@@ -13,11 +13,14 @@
 
   <description>
     <p>
-      Noise Generator plays continuous background noise, shaped with a
-      10-band equalizer. One-click presets cover the classic noise colors:
-      white, pink, brown, blue and violet.
+      Noise Generator plays continuous background noise. One-click presets
+      cover the classic noise colors: white, pink, brown, blue, violet, grey
+      and green.
     </p>
     <ul>
+      <li>Each color from a dedicated generator that follows its ideal curve</li>
+      <li>A tone slider from deep to bright, reaching every shade between the colors</li>
+      <li>An optional 11-band equalizer for shaping the sound further</li>
       <li>Save your own equalizer settings as named presets</li>
       <li>Constant loudness: switching presets changes the tone, not the volume</li>
       <li>Media keys and desktop media controls through MPRIS</li>

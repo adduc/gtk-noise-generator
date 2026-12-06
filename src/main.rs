@@ -2,6 +2,8 @@
 // Copyright (C) 2026 John Long
 
 mod audio;
+mod color;
+mod dsp;
 mod mpris;
 mod noise;
 mod player;
@@ -10,19 +12,20 @@ mod settings;
 mod test_util;
 mod user_presets;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gtk::prelude::*;
 use gtk::{
-    Align, Application, ApplicationWindow, Box as GtkBox, Button, Entry, Label, ListBox,
-    MenuButton, Orientation, Popover, PositionType, Scale, ScrolledWindow, glib,
+    Align, Application, ApplicationWindow, Box as GtkBox, Button, Entry, Expander, Grid, Label,
+    ListBox, MenuButton, Orientation, Popover, PositionType, Scale, ScrolledWindow, ToggleButton,
+    glib,
 };
 
 use audio::Controls;
-use noise::{BAND_COUNT, MAX_DB, MIN_DB, Preset, PresetRef};
-use player::Player;
+use noise::{BAND_COUNT, MAX_DB, MAX_SLOPE, MIN_DB, MIN_SLOPE, Preset, PresetRef, SLOPE_STEP};
+use player::{Player, Widgets};
 use settings::{Settings, WindowState};
 use user_presets::PresetLibrary;
 
@@ -31,7 +34,7 @@ const APP_ID: &str = "us.jlong.NoiseGenerator";
 fn main() -> glib::ExitCode {
     // Apply saved settings before audio starts, so the first sound is already right.
     let settings = Settings::load();
-    let controls = Controls::new(&settings.band_db, settings.volume);
+    let controls = Controls::new(&settings.setting, settings.volume);
 
     // The stream must stay alive for the whole program, so it lives here in
     // main (cpal streams are not Send, so it can't move into GTK callbacks freely).
@@ -47,7 +50,10 @@ fn main() -> glib::ExitCode {
     // The icon is installed under the app ID (see data/icons). GNOME on Wayland
     // takes it from the .desktop file; this covers X11 and other desktops.
     // It must run in startup: GTK isn't initialized until the app starts.
-    app.connect_startup(|_| gtk::Window::set_default_icon_name(APP_ID));
+    app.connect_startup(|_| {
+        gtk::Window::set_default_icon_name(APP_ID);
+        load_css();
+    });
     app.connect_activate(move |app| {
         // Launching again activates the running instance: show its window
         // rather than building a second one.
@@ -59,6 +65,38 @@ fn main() -> glib::ExitCode {
     app.run()
 }
 
+/// The pressed color button takes the accent color, like the Play button,
+/// so the playing color stands out from the rest. GTK's built-in theme
+/// names its accent `theme_selected_bg_color` and paints buttons with a
+/// background *image*, so the color goes there; hover and press shade it
+/// the way the theme shades its own accent buttons.
+const CSS: &str = "
+.color-buttons > button:checked {
+    color: @theme_selected_fg_color;
+    background-image: image(@theme_selected_bg_color);
+    border-color: shade(@theme_selected_bg_color, 0.8);
+}
+.color-buttons > button:checked:hover {
+    background-image: image(shade(@theme_selected_bg_color, 1.08));
+}
+.color-buttons > button:checked:active {
+    background-image: image(shade(@theme_selected_bg_color, 0.9));
+}
+";
+
+fn load_css() {
+    let Some(display) = gtk::gdk::Display::default() else {
+        return;
+    };
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(CSS);
+    gtk::style_context_add_provider_for_display(
+        &display,
+        &provider,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+}
+
 fn build_ui(app: &Application, controls: Arc<Controls>, settings: &Settings) {
     // Controls first: the Player wires them up, and the layout below needs it.
     let sliders: Vec<Scale> = (0..BAND_COUNT)
@@ -66,7 +104,7 @@ fn build_ui(app: &Application, controls: Arc<Controls>, settings: &Settings) {
             let scale = Scale::with_range(Orientation::Vertical, MIN_DB as f64, MAX_DB as f64, 1.0);
             // Vertical scales put the minimum at the top by default.
             scale.set_inverted(true);
-            scale.set_value(settings.band_db[band] as f64);
+            scale.set_value(settings.setting.band_db[band] as f64);
             scale.set_digits(0);
             scale.set_draw_value(true);
             scale.set_value_pos(PositionType::Top);
@@ -77,6 +115,30 @@ fn build_ui(app: &Application, controls: Arc<Controls>, settings: &Settings) {
             scale
         })
         .collect();
+    // Tone: one slider for the straight-line colors, deep on the left.
+    let tone = Scale::with_range(
+        Orientation::Horizontal,
+        MIN_SLOPE as f64,
+        MAX_SLOPE as f64,
+        SLOPE_STEP as f64,
+    );
+    tone.set_hexpand(true);
+    tone.set_draw_value(false);
+    // It's a position between two ends, not an amount: no fill from the left.
+    tone.set_has_origin(false);
+    // Snap to whole steps, so the EQ stays on whole dB and presets are exact.
+    tone.set_round_digits(0);
+    for preset in Preset::ALL {
+        if let Some(slope) = preset.slope() {
+            tone.add_mark(slope as f64, PositionType::Bottom, Some(preset.label()));
+        }
+    }
+    let tone_caption = Label::builder()
+        .xalign(1.0)
+        .width_chars(14)
+        .css_classes(["dim-label", "numeric"])
+        .build();
+
     let volume = Scale::with_range(Orientation::Horizontal, 0.0, 1.0, 0.01);
     volume.set_value(settings.volume as f64);
     volume.set_hexpand(true);
@@ -90,9 +152,14 @@ fn build_ui(app: &Application, controls: Arc<Controls>, settings: &Settings) {
     let player = Player::new(
         controls,
         Rc::new(PresetLibrary::open()),
-        sliders.clone(),
-        volume.clone(),
-        play.clone(),
+        Widgets {
+            sliders: sliders.clone(),
+            tone: tone.clone(),
+            tone_caption: tone_caption.clone(),
+            volume: volume.clone(),
+            play_button: play.clone(),
+        },
+        settings.setting.sound,
     );
     if let Some(preset) = settings.preset.clone() {
         player.restore_current(preset);
@@ -113,7 +180,76 @@ fn build_ui(app: &Application, controls: Arc<Controls>, settings: &Settings) {
         .build();
     root.append(&title);
 
-    // Equalizer: one vertical slider per octave band.
+    // Presets: built-in noise colors, plus the user's own saved presets.
+    let preset_row = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .halign(Align::Center)
+        .spacing(12)
+        .build();
+    let builtin_presets = GtkBox::builder()
+        .orientation(Orientation::Horizontal)
+        .css_classes(["linked", "color-buttons"])
+        .build();
+    // Toggle buttons in one group, like radio buttons: the playing color
+    // stays pressed. None is pressed for an in-between tone, a custom EQ or
+    // a saved preset.
+    let color_buttons: Vec<(Preset, ToggleButton)> = Preset::ALL
+        .into_iter()
+        .map(|preset| {
+            let button = ToggleButton::builder()
+                .label(preset.label())
+                .tooltip_text(preset.description())
+                .build();
+            (preset, button)
+        })
+        .collect();
+    // True while the buttons are being set to match the player, so that
+    // doesn't count as a click.
+    let syncing_buttons = Rc::new(Cell::new(false));
+    for (preset, button) in &color_buttons {
+        if let Some((_, first)) = color_buttons.first()
+            && first != button
+        {
+            button.set_group(Some(first));
+        }
+        let (player, syncing, preset) = (player.clone(), syncing_buttons.clone(), *preset);
+        button.connect_toggled(move |button| {
+            // Toggled fires for the button released, too; act on the pressed one.
+            if button.is_active() && !syncing.get() {
+                player.apply(PresetRef::Builtin(preset));
+            }
+        });
+        builtin_presets.append(button);
+    }
+    let sync_buttons = {
+        let player = player.clone();
+        move || {
+            let current = player.current();
+            syncing_buttons.set(true);
+            for (preset, button) in &color_buttons {
+                button.set_active(current == Some(PresetRef::Builtin(*preset)));
+            }
+            syncing_buttons.set(false);
+        }
+    };
+    sync_buttons();
+    player.connect_changed(sync_buttons);
+    preset_row.append(&builtin_presets);
+    preset_row.append(&PresetMenu::build(player.clone()));
+    root.append(&preset_row);
+
+    // Tone and volume share a grid so their labels and sliders line up.
+    let controls_grid = Grid::builder().row_spacing(12).column_spacing(12).build();
+    let row_label = |text: &str| Label::builder().label(text).xalign(0.0).build();
+    controls_grid.attach(&row_label("Tone"), 0, 0, 1, 1);
+    controls_grid.attach(&tone, 1, 0, 1, 1);
+    controls_grid.attach(&tone_caption, 2, 0, 1, 1);
+    controls_grid.attach(&row_label("Volume"), 0, 1, 1, 1);
+    controls_grid.attach(&volume, 1, 1, 1, 1);
+    root.append(&controls_grid);
+    root.append(&play);
+
+    // Custom equalizer, tucked away: one vertical slider per octave band.
     let eq_row = GtkBox::builder()
         .orientation(Orientation::Horizontal)
         .spacing(6)
@@ -133,49 +269,26 @@ fn build_ui(app: &Application, controls: Arc<Controls>, settings: &Settings) {
         );
         eq_row.append(&column);
     }
-    root.append(&eq_row);
-
     let axis_hint = Label::builder()
         .label("Band levels in dB (Hz below). Levels are relative; loudness is set by Volume.")
         .wrap(true)
         .css_classes(["dim-label", "caption"])
         .build();
-    root.append(&axis_hint);
-
-    // Presets: built-in noise colors, plus the user's own saved presets.
-    let preset_row = GtkBox::builder()
-        .orientation(Orientation::Horizontal)
-        .halign(Align::Center)
+    let eq_content = GtkBox::builder()
+        .orientation(Orientation::Vertical)
         .spacing(12)
+        .margin_top(12)
         .build();
-    let builtin_presets = GtkBox::builder()
-        .orientation(Orientation::Horizontal)
-        .css_classes(["linked"])
+    eq_content.append(&eq_row);
+    eq_content.append(&axis_hint);
+    let eq_expander = Expander::builder()
+        .label("Custom equalizer")
+        .expanded(settings.window.eq_expanded)
+        .child(&eq_content)
         .build();
-    for preset in Preset::ALL {
-        let button = Button::builder()
-            .label(preset.label())
-            .tooltip_text(preset.description())
-            .build();
-        let player = player.clone();
-        button.connect_clicked(move |_| {
-            player.apply(PresetRef::Builtin(preset));
-        });
-        builtin_presets.append(&button);
-    }
-    preset_row.append(&builtin_presets);
-    preset_row.append(&PresetMenu::build(player.clone()));
-    root.append(&preset_row);
+    root.append(&eq_expander);
 
-    let volume_row = GtkBox::builder()
-        .orientation(Orientation::Horizontal)
-        .spacing(12)
-        .build();
-    volume_row.append(&Label::new(Some("Volume")));
-    volume_row.append(&volume);
-    root.append(&volume_row);
-    root.append(&play);
-
+    let eq_expander_for_close = eq_expander.clone();
     let window = ApplicationWindow::builder()
         .application(app)
         .title("Noise Generator")
@@ -187,17 +300,19 @@ fn build_ui(app: &Application, controls: Arc<Controls>, settings: &Settings) {
     }
     {
         let player = player.clone();
+        let eq_expander = eq_expander_for_close;
         window.connect_close_request(move |window| {
             // GTK keeps the default size in step with the unmaximized size,
             // so a maximized window still restores to where it was.
             let (width, height) = window.default_size();
             let settings = Settings {
-                band_db: player.band_db(),
+                setting: player.setting(),
                 preset: player.current(),
                 volume: player.volume(),
                 window: WindowState {
                     size: (width > 0 && height > 0).then_some((width, height)),
                     maximized: window.is_maximized(),
+                    eq_expanded: eq_expander.is_expanded(),
                 },
             };
             if let Err(err) = settings.save() {
@@ -206,6 +321,17 @@ fn build_ui(app: &Application, controls: Arc<Controls>, settings: &Settings) {
             glib::Propagation::Proceed
         });
     }
+    // Collapsing the equalizer gives its space back: drop the saved height,
+    // so the window shrinks to fit instead of keeping an empty gap.
+    eq_expander.connect_expanded_notify(glib::clone!(
+        #[weak]
+        window,
+        move |expander| {
+            if !expander.is_expanded() && !window.is_maximized() {
+                window.set_default_size(window.width(), -1);
+            }
+        }
+    ));
     // Media keys and shell media controls. The name is released at exit.
     mpris::start(&window, player);
     window.present();
@@ -296,7 +422,7 @@ impl PresetMenu {
         MenuButton::builder()
             .label("My Presets")
             .popover(&popover)
-            .tooltip_text("Save the current EQ as a preset, or load one")
+            .tooltip_text("Save the current sound as a preset, or load one")
             .build()
     }
 
@@ -320,7 +446,7 @@ impl PresetMenu {
         if !user_presets::is_valid_name(&name) {
             return;
         }
-        match self.player.library().save(&name, &self.player.band_db()) {
+        match self.player.library().save(&name, &self.player.setting()) {
             Ok(()) => self.player.mark_current(Some(PresetRef::User(name))),
             Err(err) => eprintln!("failed to save preset {name:?}: {err}"),
         }

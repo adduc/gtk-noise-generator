@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 John Long
 
-//! Persists EQ, the active preset, volume and window size between runs in an
+//! Persists the sound, the active preset, volume and window size between runs in an
 //! INI-style file under the XDG config dir (usually
 //! ~/.config/noise-generator/settings.ini). GLib's KeyFile is used instead of
 //! GSettings, which would need an installed schema.
@@ -10,9 +10,11 @@ use std::path::{Path, PathBuf};
 
 use gtk::glib::{self, KeyFile, KeyFileFlags};
 
-use crate::noise::{self, BAND_COUNT, MAX_DB, MIN_DB, Preset, PresetRef};
+use crate::noise::{self, BAND_COUNT, MAX_DB, MIN_DB, Preset, PresetRef, Setting, Sound};
 
 const EQ_GROUP: &str = "eq";
+const SOUND_KEY: &str = "sound";
+const TONE_KEY: &str = "tone";
 // Separate keys, so a saved preset named like a built-in one stays distinct.
 const BUILTIN_PRESET_KEY: &str = "builtin_preset";
 const USER_PRESET_KEY: &str = "user_preset";
@@ -23,28 +25,32 @@ const WINDOW_GROUP: &str = "window";
 const WIDTH_KEY: &str = "width";
 const HEIGHT_KEY: &str = "height";
 const MAXIMIZED_KEY: &str = "maximized";
+const EQ_EXPANDED_KEY: &str = "eq_expanded";
 
 pub struct Settings {
-    pub band_db: [f32; BAND_COUNT],
-    /// The preset `band_db` came from, if the EQ wasn't hand-tweaked.
+    pub setting: Setting,
+    /// The preset `setting` came from, if it wasn't changed since.
     pub preset: Option<PresetRef>,
     pub volume: f32,
     pub window: WindowState,
 }
 
-/// The window's unmaximized size, and whether it was maximized. A `None`
-/// size means the window opens at its natural size.
+/// The window's unmaximized size, whether it was maximized, and whether the
+/// custom equalizer was open. A `None` size means the window opens at its
+/// natural size.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct WindowState {
     pub size: Option<(i32, i32)>,
     pub maximized: bool,
+    pub eq_expanded: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            band_db: [0.0; BAND_COUNT],
-            preset: None,
+            setting: Setting::default(),
+            // The default sound is white noise, so its button starts pressed.
+            preset: Some(PresetRef::Builtin(Preset::White)),
             volume: DEFAULT_VOLUME,
             window: WindowState::default(),
         }
@@ -67,13 +73,13 @@ impl Settings {
         if file.load_from_file(path, KeyFileFlags::NONE).is_err() {
             return Self::default();
         }
-        let band_db = read_bands(&file, EQ_GROUP);
+        let setting = read_setting(&file, EQ_GROUP);
         let preset = read_preset(&file);
         let volume = file
             .double(OUTPUT_GROUP, VOLUME_KEY)
             .map_or(DEFAULT_VOLUME, |v| (v as f32).clamp(0.0, 1.0));
         Self {
-            band_db,
+            setting,
             preset,
             volume,
             window: read_window(&file),
@@ -82,7 +88,7 @@ impl Settings {
 
     fn save_to(&self, path: &Path) -> Result<(), glib::Error> {
         let file = KeyFile::new();
-        write_bands(&file, EQ_GROUP, &self.band_db);
+        write_setting(&file, EQ_GROUP, &self.setting);
         match &self.preset {
             Some(PresetRef::Builtin(preset)) => {
                 file.set_string(EQ_GROUP, BUILTIN_PRESET_KEY, preset.label())
@@ -96,6 +102,7 @@ impl Settings {
             file.set_integer(WINDOW_GROUP, HEIGHT_KEY, height);
         }
         file.set_boolean(WINDOW_GROUP, MAXIMIZED_KEY, self.window.maximized);
+        file.set_boolean(WINDOW_GROUP, EQ_EXPANDED_KEY, self.window.eq_expanded);
         save_key_file(&file, path)
     }
 }
@@ -117,6 +124,7 @@ fn read_window(file: &KeyFile) -> WindowState {
     WindowState {
         size: dimension(WIDTH_KEY).zip(dimension(HEIGHT_KEY)),
         maximized: file.boolean(WINDOW_GROUP, MAXIMIZED_KEY).unwrap_or(false),
+        eq_expanded: file.boolean(WINDOW_GROUP, EQ_EXPANDED_KEY).unwrap_or(false),
     }
 }
 
@@ -133,16 +141,54 @@ fn band_key(band: usize) -> String {
     format!("band_{}", noise::band_label(band))
 }
 
+/// Reads a sound and its equalizer settings from `group`:
+///
+/// ```ini
+/// sound=tone      # or grey, green, custom
+/// tone=-4         # dB/octave, for sound=tone
+/// band_31=6       # ...and so on, for sound=custom
+/// ```
+///
+/// A missing or unknown `sound` means the custom EQ, so plain band levels
+/// (as older versions wrote them) still load.
+pub fn read_setting(file: &KeyFile, group: &str) -> Setting {
+    let sound = match file.string(group, SOUND_KEY).ok().as_deref() {
+        Some("tone") => Sound::Tone(file.double(group, TONE_KEY).map_or(0.0, |v| v as f32)),
+        Some("grey") => Sound::Grey,
+        Some("green") => Sound::Green,
+        _ => Sound::Custom,
+    };
+    Setting::new(sound, read_bands(file, group))
+}
+
+/// Writes a sound to `group`. Band levels are written only for the custom
+/// EQ: the colors' are implied.
+pub fn write_setting(file: &KeyFile, group: &str, setting: &Setting) {
+    let name = match setting.sound {
+        Sound::Tone(slope) => {
+            file.set_double(group, TONE_KEY, slope as f64);
+            "tone"
+        }
+        Sound::Grey => "grey",
+        Sound::Green => "green",
+        Sound::Custom => {
+            write_bands(file, group, &setting.band_db);
+            "custom"
+        }
+    };
+    file.set_string(group, SOUND_KEY, name);
+}
+
 /// Reads EQ levels from `group`. Each missing or malformed band falls back
 /// to 0 dB on its own, and out-of-range values are clamped.
-pub fn read_bands(file: &KeyFile, group: &str) -> [f32; BAND_COUNT] {
+fn read_bands(file: &KeyFile, group: &str) -> [f32; BAND_COUNT] {
     std::array::from_fn(|band| {
         file.double(group, &band_key(band))
             .map_or(0.0, |db| (db as f32).clamp(MIN_DB, MAX_DB))
     })
 }
 
-pub fn write_bands(file: &KeyFile, group: &str, band_db: &[f32; BAND_COUNT]) {
+fn write_bands(file: &KeyFile, group: &str, band_db: &[f32; BAND_COUNT]) {
     for (band, db) in band_db.iter().enumerate() {
         file.set_double(group, &band_key(band), *db as f64);
     }
@@ -167,18 +213,19 @@ mod tests {
         let dir = TempDir::new("round_trip");
         let path = dir.join("nested/settings.ini");
         let saved = Settings {
-            band_db: Preset::Pink.band_db(),
+            setting: Preset::Pink.setting(),
             preset: Some(PresetRef::Builtin(Preset::Pink)),
             volume: 0.3,
             window: WindowState {
                 size: Some((640, 480)),
                 maximized: true,
+                eq_expanded: true,
             },
         };
         saved.save_to(&path).unwrap();
 
         let loaded = Settings::load_from(&path);
-        assert_eq!(loaded.band_db, saved.band_db);
+        assert_eq!(loaded.setting, saved.setting);
         assert_eq!(loaded.preset, saved.preset);
         assert_eq!(loaded.volume, saved.volume);
         assert_eq!(loaded.window, saved.window);
@@ -214,9 +261,12 @@ mod tests {
         std::fs::write(&path, "[eq]\nband_1k=99\nband_31=oops\nband_125=-6\n").unwrap();
 
         let loaded = Settings::load_from(&path);
-        assert_eq!(loaded.band_db[5], MAX_DB); // clamped
-        assert_eq!(loaded.band_db[0], 0.0); // unparsable -> default
-        assert_eq!(loaded.band_db[2], -6.0);
+        assert_eq!(loaded.setting.sound, Sound::Custom); // bands without a sound
+        let bands = loaded.setting.band_db;
+        assert_eq!(bands[6], MAX_DB); // clamped
+        assert_eq!(bands[1], 0.0); // unparsable -> default
+        assert_eq!(bands[3], -6.0);
+        assert_eq!(bands[0], 0.0); // missing -> default
         assert_eq!(loaded.volume, DEFAULT_VOLUME); // missing -> default
         assert_eq!(loaded.window, WindowState::default());
     }
@@ -224,9 +274,32 @@ mod tests {
     #[test]
     fn missing_file_gives_defaults() {
         let loaded = Settings::load_from(&TempDir::new("missing").join("settings.ini"));
-        assert_eq!(loaded.band_db, [0.0; BAND_COUNT]);
-        assert_eq!(loaded.preset, None);
+        assert_eq!(loaded.setting, Preset::White.setting());
+        assert_eq!(loaded.preset, Some(PresetRef::Builtin(Preset::White)));
         assert_eq!(loaded.volume, DEFAULT_VOLUME);
+    }
+
+    #[test]
+    fn sounds_round_trip_through_file() {
+        let dir = TempDir::new("sounds");
+        let path = dir.join("settings.ini");
+        let custom: [f32; BAND_COUNT] = std::array::from_fn(|i| i as f32 - 3.0);
+        for setting in [
+            Setting::new(Sound::Tone(-4.0), [0.0; BAND_COUNT]),
+            Setting::new(Sound::Grey, [0.0; BAND_COUNT]),
+            Setting::new(Sound::Green, [0.0; BAND_COUNT]),
+            Setting::new(Sound::Custom, custom),
+        ] {
+            let saved = Settings {
+                setting,
+                ..Default::default()
+            };
+            saved.save_to(&path).unwrap();
+            assert_eq!(Settings::load_from(&path).setting, setting);
+        }
+        // A hand-edited tone off the slider's steps snaps back onto them.
+        std::fs::write(&path, "[eq]\nsound=tone\ntone=-4.4\n").unwrap();
+        assert_eq!(Settings::load_from(&path).setting.sound, Sound::Tone(-4.0));
     }
 
     fn key_file(contents: &str) -> KeyFile {
@@ -246,7 +319,8 @@ mod tests {
             negative,
             WindowState {
                 size: None,
-                maximized: true
+                maximized: true,
+                eq_expanded: false,
             }
         );
     }
