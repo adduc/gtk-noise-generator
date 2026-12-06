@@ -1,20 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 John Long
 
-//! User-saved EQ presets, stored as one INI group per preset in
-//! presets.ini next to settings.ini:
+//! User-saved presets, stored as one INI group per preset in presets.ini
+//! next to settings.ini, in the same form as settings.ini's `[eq]` group:
 //!
 //! ```ini
 //! [Rainy night]
+//! sound=custom
 //! band_31=6
 //! ...
+//!
+//! [Deep pink]
+//! sound=tone
+//! tone=-4
 //! ```
 
 use std::path::PathBuf;
 
 use gtk::glib::{self, KeyFile, KeyFileFlags};
 
-use crate::noise::BAND_COUNT;
+use crate::noise::Setting;
 use crate::settings;
 
 pub struct PresetLibrary {
@@ -51,16 +56,22 @@ impl PresetLibrary {
         names
     }
 
-    pub fn get(&self, name: &str) -> Option<[f32; BAND_COUNT]> {
+    pub fn get(&self, name: &str) -> Option<Setting> {
         self.file
             .has_group(name)
-            .then(|| settings::read_bands(&self.file, name))
+            .then(|| settings::read_setting(&self.file, name))
     }
 
     /// Saves (or overwrites) a preset. `name` must pass [`is_valid_name`].
-    pub fn save(&self, name: &str, band_db: &[f32; BAND_COUNT]) -> Result<(), glib::Error> {
-        settings::write_bands(&self.file, name, band_db);
+    pub fn save(&self, name: &str, setting: &Setting) -> Result<(), glib::Error> {
+        self.write(name, setting);
         settings::save_key_file(&self.file, &self.path)
+    }
+
+    /// Replaces `name`'s group, so no keys linger from what it was before.
+    fn write(&self, name: &str, setting: &Setting) {
+        let _ = self.file.remove_group(name);
+        settings::write_setting(&self.file, name, setting);
     }
 
     pub fn delete(&self, name: &str) -> Result<(), glib::Error> {
@@ -77,11 +88,11 @@ impl PresetLibrary {
         if old == new {
             return Ok(());
         }
-        let band_db = self.get(old).ok_or(RenameError::NotFound)?;
+        let setting = self.get(old).ok_or(RenameError::NotFound)?;
         if self.file.has_group(new) {
             return Err(RenameError::AlreadyExists);
         }
-        settings::write_bands(&self.file, new, &band_db);
+        self.write(new, &setting);
         self.file.remove_group(old).map_err(RenameError::Io)?;
         settings::save_key_file(&self.file, &self.path).map_err(RenameError::Io)
     }
@@ -117,20 +128,26 @@ pub fn is_valid_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::noise::{BAND_COUNT, Preset, Sound};
     use crate::test_util::TempDir;
+
+    fn custom(band_db: [f32; BAND_COUNT]) -> Setting {
+        Setting::new(Sound::Custom, band_db)
+    }
 
     #[test]
     fn save_get_delete_round_trip_through_disk() {
         let dir = TempDir::new("presets_round_trip");
         let path = dir.join("presets.ini");
-        let bands: [f32; BAND_COUNT] = std::array::from_fn(|i| i as f32 - 4.0);
+        let bands = custom(std::array::from_fn(|i| i as f32 - 4.0));
+        let deep_pink = Setting::new(Sound::Tone(-4.0), [0.0; BAND_COUNT]);
 
         let library = PresetLibrary::open_at(path.clone());
         library.save("rainy Night", &bands).unwrap();
+        library.save("Airplane cabin ✈", &deep_pink).unwrap();
         library
-            .save("Airplane cabin ✈", &[3.0; BAND_COUNT])
+            .save("Brownish", &custom([-1.0; BAND_COUNT]))
             .unwrap();
-        library.save("Brownish", &[-1.0; BAND_COUNT]).unwrap();
 
         // Reopen to prove everything went through the file.
         let library = PresetLibrary::open_at(path.clone());
@@ -139,14 +156,17 @@ mod tests {
             ["Airplane cabin ✈", "Brownish", "rainy Night"]
         );
         assert_eq!(library.get("rainy Night"), Some(bands));
+        assert_eq!(library.get("Airplane cabin ✈"), Some(deep_pink));
         assert_eq!(library.get("missing"), None);
 
-        library.save("Brownish", &[-2.0; BAND_COUNT]).unwrap(); // overwrite
+        // Overwriting with a color drops the old band levels.
+        library.save("Brownish", &Preset::Grey.setting()).unwrap();
+        assert!(!library.file.has_key("Brownish", "band_1k").unwrap_or(true));
         library.delete("Airplane cabin ✈").unwrap();
 
         let library = PresetLibrary::open_at(path);
         assert_eq!(library.names(), ["Brownish", "rainy Night"]);
-        assert_eq!(library.get("Brownish"), Some([-2.0; BAND_COUNT]));
+        assert_eq!(library.get("Brownish"), Some(Preset::Grey.setting()));
     }
 
     #[test]
@@ -157,7 +177,7 @@ mod tests {
 
         let library = PresetLibrary::open_at(path.clone());
         assert!(library.names().is_empty());
-        library.save("New", &[0.0; BAND_COUNT]).unwrap();
+        library.save("New", &Setting::default()).unwrap();
 
         let backup = std::fs::read_to_string(dir.join("presets.ini.bak")).unwrap();
         assert_eq!(backup, "this is not an ini file\n");
@@ -168,10 +188,11 @@ mod tests {
     fn rename_moves_bands_and_refuses_to_clobber() {
         let dir = TempDir::new("presets_rename");
         let path = dir.join("presets.ini");
-        let rain: [f32; BAND_COUNT] = std::array::from_fn(|i| i as f32);
+        let rain = custom(std::array::from_fn(|i| i as f32));
+        let wind = custom([-3.0; BAND_COUNT]);
         let library = PresetLibrary::open_at(path.clone());
         library.save("rain", &rain).unwrap();
-        library.save("Wind", &[-3.0; BAND_COUNT]).unwrap();
+        library.save("Wind", &wind).unwrap();
 
         assert!(matches!(
             library.rename("rain", "Wind"),
@@ -192,7 +213,7 @@ mod tests {
         assert_eq!(library.names(), ["Rain", "Wind"]);
         assert_eq!(library.get("Rain"), Some(rain));
         assert_eq!(library.get("rain"), None);
-        assert_eq!(library.get("Wind"), Some([-3.0; BAND_COUNT])); // untouched
+        assert_eq!(library.get("Wind"), Some(wind)); // untouched
     }
 
     #[test]
