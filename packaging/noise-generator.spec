@@ -14,7 +14,7 @@ Summary:        Play white, pink, brown and other colored noise
 # dependencies change.
 SourceLicense:  GPL-3.0-or-later
 License:        GPL-3.0-or-later AND Apache-2.0 AND MIT AND (MIT OR Apache-2.0) AND Unicode-3.0 AND (Unlicense OR MIT) AND (BSD-2-Clause OR MIT OR Apache-2.0) AND (BSD-3-Clause OR MIT OR Apache-2.0) AND (Zlib OR Apache-2.0 OR MIT)
-URL:            https://github.com/adduc/noise-generator
+URL:            https://github.com/adduc/noise-generator-gtk
 Source0:        %{name}-%{version}.tar.gz
 Source1:        %{name}-%{version}-vendor.tar.xz
 

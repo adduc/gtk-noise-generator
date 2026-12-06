@@ -83,7 +83,7 @@ sudo make install PREFIX=/usr/local
 
 ### Fedora RPM
 
-Each [release](https://github.com/adduc/noise-generator/releases) has an RPM
+Each [release](https://github.com/adduc/noise-generator-gtk/releases) has an RPM
 for Fedora 44 (x86_64). Download it and install it with dnf:
 
 ```sh
